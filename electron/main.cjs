@@ -2900,23 +2900,34 @@ function syncWatchers() {
   return syncing;
 }
 async function startWatcher(e) {
-  const slot = { id: e.id, watcher: null, node: null, stopped: false };
-  watchers.set(e.id, slot);
   let base = e.id === 'local' ? server.DEFAULT_URL : e.url;
   let headers = {};
+  let state = null;
+  let bin = null;
   if (e.mesh) {
-    const state = mesh.stateDir(app.getPath('userData'), e.mesh.control);
-    const bin = mesh.helperPath(__dirname);
+    state = mesh.stateDir(app.getPath('userData'), e.mesh.control);
+    bin = mesh.helperPath(__dirname);
     // No node there (never joined from this app, or removed by hand): nothing to watch without a new join code.
     if (!bin || !mesh.hasNode(state) || joining) return;
+  }
+  const slot = { id: e.id, watcher: null, node: null, stopped: false };
+  watchers.set(e.id, slot);
+  if (e.mesh) {
     try {
       const saved = Number(e.mesh.port);
       const port = saved && saved !== MESH?.port && (await mesh.waitPortFree(saved, 1000)) ? saved : await mesh.freePort(0);
+      if (slot.stopped || watchersOff() || joining) {
+        if (watchers.get(e.id) === slot) watchers.delete(e.id);
+        return;
+      }
       slot.starting = mesh.start({ bin, control: e.mesh.control, target: e.mesh.target, state, port, log: (l) => console.log(`[watch ${e.id}]`, l) });
       const node = await slot.starting;
       // Kept on the slot first: a stopWatcher waiting for this start ends it (and waits for its exit).
       slot.node = node;
-      if (slot.stopped) return;
+      if (slot.stopped) {
+        node.stop();
+        return;
+      }
       if (watchersOff()) return void stopWatcher(e.id);
       base = `http://127.0.0.1:${port}`;
       headers = { [mesh.HEADER]: node.secret };
@@ -2926,12 +2937,13 @@ async function startWatcher(e) {
         if (slot.stopped) return;
         // The background node ended by itself: try again at the next sync.
         slot.watcher?.stop();
-        watchers.delete(e.id);
+        if (watchers.get(e.id) === slot) watchers.delete(e.id);
       });
     } catch (err) {
+      if (slot.stopped) return;
       console.log(`[watch ${e.id}] no node: ${err?.message || err}`);
       // Removed from that server on another device: signed out there, like the current one (signedOutByServer).
-      if (err?.removed && !slot.stopped) return void signedOutByServer(e.id);
+      if (err?.removed) return void signedOutByServer(e.id);
       // Tried again at the next sync (every few minutes).
       setTimeout(() => watchers.get(e.id) === slot && watchers.delete(e.id), 10 * 60_000).unref?.();
       return;
